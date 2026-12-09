@@ -87,6 +87,8 @@ model Company {
   vendors          Vendor[]
   carts            Cart[]
   banners          Banner[]
+  upiConfigs       UpiGatewayConfig[]
+  upiTransactions  UpiTransaction[]
   trial            Boolean        @default(true)
   primaryEmail     String
   secondaryEmail   String?
@@ -196,6 +198,8 @@ model Branch {
 
   users      User[]
   invoices   Invoice[]
+  upiConfigs      UpiGatewayConfig[]
+  upiTransactions UpiTransaction[]
   branchItems BranchItem[] 
   stockLedger StockLedger[]
 
@@ -495,6 +499,7 @@ model Invoice {
   expenseImages ExpenseImage[]
   items         InvoiceItem[]
   payments      Payment[]
+  upiTransaction UpiTransaction?
   invoiceTax    InvoiceTax[]
 
   totalAmount Float
@@ -704,4 +709,60 @@ model Images {
   createdAt DateTime @default(now())
 
   @@map("images")
+}
+
+/// BucksBox UPI QR credentials. branchId null = the company default; a row
+/// with a branchId overrides it for that branch. The key never leaves the
+/// backend: the POS only sees QR images and server-verified outcomes.
+model UpiGatewayConfig {
+  id          String  @id @default(uuid())
+  companyId   String
+  company     Company @relation(fields: [companyId], references: [id])
+  branchId    String?
+  branch      Branch? @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  provider    String  @default("BUCKSBOX")
+  environment String  @default("staging") // staging | production
+  clientId    String
+  keySecret   String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, branchId])
+}
+
+enum UpiTxnStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  EXPIRED
+  CANCELLED
+  REVIEW
+}
+
+/// One dynamic QR shown at the POS. Its status is only ever set from the
+/// BucksBox UpiStatus answer, never from the client. A SUCCESS row is used by
+/// exactly one POS checkout (invoiceId), which records it as the UPI payment.
+model UpiTransaction {
+  id             String       @id @default(uuid())
+  companyId      String
+  company        Company      @relation(fields: [companyId], references: [id])
+  branchId       String?
+  branch         Branch?      @relation(fields: [branchId], references: [id])
+  amount         Float
+  gatewayOrderId String       @unique
+  transId        String?      @unique
+  status         UpiTxnStatus @default(PENDING)
+  message        String?
+  rrn            String?
+  payerVpa       String?
+  rawResponse    String?
+  createdById    String?
+  invoiceId      String?      @unique
+  invoice        Invoice?     @relation(fields: [invoiceId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([companyId, status])
 }

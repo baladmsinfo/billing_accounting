@@ -559,12 +559,54 @@ fastify.post(
     async (req, reply) => {
         const {
             cartId,
-            paymentMethod,
             customer,
-            branchId
+            branchId,
+            upiTransactionId
         } = req.body;
+        let { paymentMethod } = req.body;
 
         const companyId = req.companyId || req.user.companyId;
+
+        // ── GATEWAY UPI (BucksBox QR, see routes/upi.js) ───────────────
+        // The sale is paid by a QR the server itself confirmed with BucksBox.
+        // Never trust the client: the transaction must be SUCCESS, belong to
+        // this company and not be attached to another sale yet.
+        let upiTxn = null;
+        if (upiTransactionId) {
+            upiTxn = await prisma.upiTransaction.findFirst({
+                where: { id: String(upiTransactionId), companyId }
+            });
+            if (!upiTxn) {
+                return reply.code(400).send({ statusCode: "01", message: "UPI payment not found" });
+            }
+            if (upiTxn.invoiceId) {
+                // A retried checkout (e.g. the response was lost on a bad
+                // network): this payment already booked its sale - return it
+                // instead of selling the cart twice.
+                const booked = await prisma.invoice.findUnique({
+                    where: { id: upiTxn.invoiceId },
+                    include: { branch: true }
+                });
+                return reply.send({
+                    statusCode: "00",
+                    message: "Checkout already completed for this UPI payment",
+                    invoiceId: booked.id,
+                    invoiceNumber: booked.invoiceNumber,
+                    branchId: booked.branchId,
+                    branchName: booked.branch?.name,
+                    customerId: booked.customerId,
+                    duplicate: true
+                });
+            }
+            if (upiTxn.status !== "SUCCESS") {
+                return reply.code(400).send({
+                    statusCode: "01",
+                    message: `UPI payment is not confirmed (status ${upiTxn.status})`
+                });
+            }
+            paymentMethod = "UPI";
+        }
+        if (!paymentMethod) paymentMethod = "cash";
 
         // ── BRANCH LOOKUP ──────────────────────────────────────────────
         let branch = null;
@@ -750,23 +792,59 @@ fastify.post(
             }
 
             // ── UPDATE INVOICE TOTALS ──────────────────────────────────
+            const grandTotalDue = parseFloat(totalAmount.plus(totalTax).toFixed(2));
+            // Gateway UPI: PAID only when what BucksBox confirmed covers the bill.
+            const upiStatus = upiTxn
+                ? (upiTxn.amount + 0.01 >= grandTotalDue ? "PAID" : "PARTIAL")
+                : null;
             await tx.invoice.update({
                 where: { id: invoice.id },
                 data: {
                     totalAmount: parseFloat(totalAmount.toFixed(2)),
-                    taxAmount: parseFloat(totalTax.toFixed(2))
+                    taxAmount: parseFloat(totalTax.toFixed(2)),
+                    ...(upiStatus ? { status: upiStatus } : {})
                 }
             });
 
             // ── PAYMENT ────────────────────────────────────────────────
-            await tx.payment.create({
-                data: {
-                    companyId,
-                    invoiceId: invoice.id,
-                    amount: parseFloat(totalAmount.plus(totalTax).toFixed(2)),
-                    method: paymentMethod.toUpperCase()
+            if (upiTxn) {
+                // Claim the confirmed QR for this invoice - exactly once, even
+                // if two checkouts race with the same transaction.
+                const claimed = await tx.upiTransaction.updateMany({
+                    where: { id: upiTxn.id, status: "SUCCESS", invoiceId: null },
+                    data: { invoiceId: invoice.id }
+                });
+                if (claimed.count !== 1) {
+                    const e = new Error("This UPI payment is already attached to another sale");
+                    e.appCode = "UPI_ALREADY_USED";
+                    throw e;
                 }
-            });
+                if (Math.abs(upiTxn.amount - grandTotalDue) > 0.01) {
+                    fastify.log.warn({ invoiceId: invoice.id, upiTxnId: upiTxn.id, paid: upiTxn.amount, due: grandTotalDue },
+                        "POS checkout: UPI amount differs from the server-computed bill");
+                }
+                await tx.payment.create({
+                    data: {
+                        companyId,
+                        invoiceId: invoice.id,
+                        amount: upiTxn.amount,
+                        method: "UPI",
+                        gatewayPaymentId: upiTxn.gatewayOrderId,
+                        referenceNo: upiTxn.rrn || upiTxn.transId,
+                        rawResponse: upiTxn.rawResponse,
+                        note: `BucksBox UPI QR${upiTxn.payerVpa ? ` from ${upiTxn.payerVpa}` : ""}`
+                    }
+                });
+            } else {
+                await tx.payment.create({
+                    data: {
+                        companyId,
+                        invoiceId: invoice.id,
+                        amount: grandTotalDue,
+                        method: paymentMethod.toUpperCase()
+                    }
+                });
+            }
 
             // ── JOURNAL ENTRIES ────────────────────────────────────────
             const description = `Invoice ${invoice.invoiceNumber}`;
@@ -826,6 +904,9 @@ fastify.post(
         } catch (err) {
             if (err.appCode === "INSUFFICIENT_STOCK") {
                 return reply.code(400).send({ statusCode: "01", message: err.message });
+            }
+            if (err.appCode === "UPI_ALREADY_USED") {
+                return reply.code(409).send({ statusCode: "01", message: err.message });
             }
             fastify.log.error(err);
             return reply.code(500).send({

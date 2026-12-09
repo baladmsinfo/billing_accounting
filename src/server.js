@@ -241,6 +241,7 @@ fastify.after(async () => {
   fastify.register(require('./routes/store'), { prefix: '/api/store' })
   fastify.register(require('./routes/codered.checkout.routes'), { prefix: '/api/codered' })
   fastify.register(require('./routes/pos'), { prefix: '/api/pos' })
+  fastify.register(require('./routes/upi'), { prefix: '/api/upi' })
   fastify.register(require("./routes/upload"));
 
   fastify.register(require("./plugins/subscription.js"), {
